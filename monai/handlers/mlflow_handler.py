@@ -234,6 +234,13 @@ class MLFlowHandler:
                 f"tracking_uri={effective_tracking_uri!r}. Use a SQLite URI "
                 "(sqlite:///<path>/mlruns.db) or a remote tracking URI instead."
             )
+        # validate before the client is created: with the default backend that creates ./mlruns.db
+        for name, value in (
+            ("system_metrics_sampling_interval", system_metrics_sampling_interval),
+            ("system_metrics_samples_before_logging", system_metrics_samples_before_logging),
+        ):
+            if value is not None and value <= 0:
+                raise ValueError(f"`{name}` must be a positive number, got {value}.")
         # The system metrics monitor reads the run through the global tracking uri,
         # so remember the uri that was actually settled on rather than the argument.
         self.tracking_uri = effective_tracking_uri
@@ -243,12 +250,6 @@ class MLFlowHandler:
         self.run_finish_status = mlflow.entities.RunStatus.to_string(mlflow.entities.RunStatus.FINISHED)
         self.close_on_complete = close_on_complete
         self.log_system_metrics = log_system_metrics
-        for name, value in (
-            ("system_metrics_sampling_interval", system_metrics_sampling_interval),
-            ("system_metrics_samples_before_logging", system_metrics_samples_before_logging),
-        ):
-            if value is not None and value <= 0:
-                raise ValueError(f"`{name}` must be a positive number, got {value}.")
         self.system_metrics_sampling_interval = system_metrics_sampling_interval
         self.system_metrics_samples_before_logging = system_metrics_samples_before_logging
         self.system_metrics_monitor = None

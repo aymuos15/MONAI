@@ -546,16 +546,24 @@ class TestHandlerMLFlow(unittest.TestCase):
 
     def test_system_metrics_settings_are_validated(self):
         """
-        Test that a sampling setting that mlflow does not define a behaviour for is rejected.
+        Test that a sampling setting that mlflow does not define a behaviour for is rejected,
+        before the default backend creates a database in the working directory.
         """
-        for kwargs in (
-            {"system_metrics_sampling_interval": 0},
-            {"system_metrics_sampling_interval": -1},
-            {"system_metrics_samples_before_logging": 0},
-            {"system_metrics_samples_before_logging": -5},
-        ):
-            with self.assertRaises(ValueError):
-                MLFlowHandler(log_system_metrics=True, **kwargs)
+        with tempfile.TemporaryDirectory() as tempdir:
+            cwd = os.getcwd()
+            os.chdir(tempdir)
+            try:
+                for kwargs in (
+                    {"system_metrics_sampling_interval": 0},
+                    {"system_metrics_sampling_interval": -1},
+                    {"system_metrics_samples_before_logging": 0},
+                    {"system_metrics_samples_before_logging": -5},
+                ):
+                    with self.assertRaises(ValueError):
+                        MLFlowHandler(log_system_metrics=True, **kwargs)
+                self.assertEqual(os.listdir(tempdir), [])
+            finally:
+                os.chdir(cwd)
 
     def test_multi_thread(self):
         test_uri_list = ["monai_mlflow_test1", "monai_mlflow_test2"]
