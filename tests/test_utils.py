@@ -69,6 +69,16 @@ _test_data_config: dict = {}
 # Fix dynamic warningregistry logs noise in python unit/pytest configurations
 warnings.filterwarnings("ignore", message="Accessing.*__warningregistry__")
 
+# Test processes started with "spawn" re-import torch and monai, several seconds each. On Linux a forkserver
+# imports them once and forks each child from there. Neither import initialises CUDA, so the forked children can
+# still use it. macOS keeps "spawn", its default, because forking after system frameworks load is unsafe there.
+# A forked child would otherwise share the forkserver's environment and random state, so `_prepare_child` gives it
+# the parent's current environment and fresh seeds, as spawn does. The forkserver gets `sys.path` as text when it
+# starts, so a test must not put a non-str entry, such as a `Path`, into `sys.path`.
+_START_METHOD = "forkserver" if sys.platform == "linux" else "spawn"
+if _START_METHOD == "forkserver":
+    torch.multiprocessing.set_forkserver_preload(["torch", "monai"])
+
 MODULE_PATH = Path(__file__).resolve().parents[1]
 
 TESTS_PATH = MODULE_PATH / "tests"
@@ -463,7 +473,7 @@ class DistCall:
         init_method=None,
         backend: str | None = None,
         daemon: bool | None = None,
-        method: str | None = "spawn",
+        method: str | None = _START_METHOD,
         verbose: bool = False,
     ):
         """
@@ -483,7 +493,7 @@ class DistCall:
             daemon: the process’s daemon flag.
                 When daemon=None, the initial value is inherited from the creating process.
             method: set the method which should be used to start a child process.
-                method can be 'fork', 'spawn' or 'forkserver'.
+                method can be 'fork', 'spawn' or 'forkserver'; defaults to 'forkserver' on Linux and 'spawn' elsewhere.
             verbose: whether to print NCCL debug info.
         """
         self.nnodes = int(nnodes)
@@ -508,7 +518,9 @@ class DistCall:
         self.method = method
         self.verbose = verbose
 
-    def run_process(self, func, local_rank, args, kwargs, results):
+    def run_process(self, func, local_rank, args, kwargs, results, environ=None):
+        if environ is not None:
+            _prepare_child(environ)
         _env = os.environ.copy()  # keep the original system env
         try:
             os.environ["MASTER_ADDR"] = self.master_addr
@@ -572,7 +584,7 @@ class DistCall:
             args = [obj.__name__, obj.__module__] + list(args)
 
             for proc_rank in range(self.nproc_per_node):
-                run_args = (func, proc_rank, args, kwargs, results)
+                run_args = (func, proc_rank, args, kwargs, results, dict(os.environ))
                 p = tmp.Process(target=self.run_process, args=run_args, daemon=self.daemon)
                 p.start()
                 processes.append(p)
@@ -596,7 +608,7 @@ class TimedCall:
         self,
         seconds: float = 60.0,
         daemon: bool | None = None,
-        method: str | None = "spawn",
+        method: str | None = _START_METHOD,
         force_quit: bool = True,
         skip_timing=False,
     ):
@@ -607,7 +619,7 @@ class TimedCall:
             daemon: the process’s daemon flag.
                 When daemon=None, the initial value is inherited from the creating process.
             method: set the method which should be used to start a child process.
-                method can be 'fork', 'spawn' or 'forkserver'.
+                method can be 'fork', 'spawn' or 'forkserver'; defaults to 'forkserver' on Linux and 'spawn' elsewhere.
             force_quit: whether to terminate the child process when `seconds` elapsed.
             skip_timing: whether to skip the timing constraint.
                 this is useful to include some system conditions such as
@@ -620,7 +632,9 @@ class TimedCall:
         self.method = method
 
     @staticmethod
-    def run_process(func, args, kwargs, results):
+    def run_process(func, args, kwargs, results, environ=None):
+        if environ is not None:
+            _prepare_child(environ)
         try:
             output = func(*args, **kwargs)
             results.put(output)
@@ -640,7 +654,8 @@ class TimedCall:
             func = _call_original_func
             args = [obj.__name__, obj.__module__] + list(args)
             results = tmp.Queue()
-            p = tmp.Process(target=TimedCall.run_process, args=(func, args, kwargs, results), daemon=self.daemon)
+            run_args = (func, args, kwargs, results, dict(os.environ))
+            p = tmp.Process(target=TimedCall.run_process, args=run_args, daemon=self.daemon)
             p.start()
 
             p.join(timeout=self.timeout_seconds)
@@ -693,6 +708,14 @@ def _del_original_func(obj):
     if torch.cuda.is_available():  # clean up the cached function
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
+
+
+def _prepare_child(environ: dict) -> None:
+    """Give a test process the parent's current environment and fresh random seeds, as a spawned process has."""
+    os.environ.clear()
+    os.environ.update(environ)
+    np.random.seed()
+    torch.seed()
 
 
 def _call_original_func(name, module, *args, **kwargs):
