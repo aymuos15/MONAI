@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
 import unittest
 
@@ -99,6 +100,18 @@ class TestLMDBDataset(unittest.TestCase):
             self.assertEqual(items, [[[]], [[0]], [[0, 1]], [[0, 1, 2]], [[0, 1, 2, 3]]], "Input dataset mutated.")
             self.assertNotEqual(items, list(ds), "Output data unmodified by transform.")
             self.assertIsInstance(ds.info(), dict)
+
+    def test_cache_grows_past_map_size(self):
+        """The cache is resized when it outgrows `map_size`, and every item reads back unchanged."""
+        items = [np.full((64, 64), i, dtype=np.float32) for i in range(4)]
+        tempdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tempdir)
+        with self.assertWarnsRegex(UserWarning, "Resizing the cache database"):
+            ds = LMDBDataset(
+                items, transform=Compose([]), cache_dir=tempdir, progress=False, lmdb_kwargs={"map_size": 10 * 1024}
+            )
+        self.addCleanup(ds.close)
+        np.testing.assert_array_equal(np.stack(list(ds)), np.stack(items))
 
     @parameterized.expand([TEST_CASE_1, TEST_CASE_2, TEST_CASE_3, TEST_CASE_4, TEST_CASE_5, TEST_CASE_6, TEST_CASE_7])
     def test_shape(self, transform, expected_shape, kwargs=None):
