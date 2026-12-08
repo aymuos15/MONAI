@@ -102,6 +102,8 @@ DOWNLOAD_FAIL_MSGS = (
     "authenticate",
     "timed out",  # urlopen error [Errno 110] Connection timed out
     "HTTPError",  # HTTPError: 429 Client Error: Too Many Requests for huggingface hub
+    "nodename nor servname provided",  # socket.gaierror, name resolution failed (macOS)
+    "Temporary failure in name resolution",  # socket.gaierror, name resolution failed (Linux)
 )
 
 
