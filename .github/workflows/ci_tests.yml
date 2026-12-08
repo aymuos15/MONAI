@@ -220,6 +220,7 @@ jobs:
         include:
         - os: windows-latest
         - os: ubuntu-latest
+          use-compiled: '1'  # test monai._C here; Windows and the pinned row keep testing the PyTorch fallbacks
         - os: macOS-latest  # macOS-latest is very slow (#8864), testing install only
         - os: ubuntu-latest
           python-version: '3.12'
@@ -308,6 +309,9 @@ jobs:
       run: |
         python -m unittest -v
       shell: bash
+      env:
+        # use the monai._C built above, so the compiled code paths are tested (BUILD_MONAI=1 skips the fallback tests)
+        BUILD_MONAI: ${{ matrix.use-compiled || '0' }}
     - if: runner.os == 'macOS' && needs.test_skip.outputs.skip == 0
       name: Run min tests
       run: |
