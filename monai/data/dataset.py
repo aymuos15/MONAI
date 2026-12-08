@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import warnings
+import weakref
 from collections.abc import Callable, Sequence
 from copy import copy, deepcopy
 from io import BytesIO
@@ -549,6 +550,26 @@ class CacheNTransDataset(PersistentDataset[T_co]):
         return self.transform(item_transformed, start=self.cache_n_trans)
 
 
+# py-lmdb opens each file only once per process, so LMDBDatasets sharing a cache file share its read env.
+# The env is closed when the last dataset using the file is garbage collected, or by any of them calling `close`.
+_LMDB_READ_ENVS: dict[str, Any] = {}
+_LMDB_USERS: dict[str, int] = {}
+_LMDB_USERS_LOCK = threading.Lock()
+
+
+def _release_lmdb_file(key: str) -> None:
+    """Called when an LMDBDataset is garbage collected: close the read env of its file if no other dataset uses it."""
+    with _LMDB_USERS_LOCK:
+        count = _LMDB_USERS.get(key, 0) - 1
+        if count > 0:
+            _LMDB_USERS[key] = count
+            return
+        _LMDB_USERS.pop(key, None)
+    read_env = _LMDB_READ_ENVS.pop(key, None)
+    if read_env is not None:
+        read_env.close()
+
+
 class LMDBDataset(PersistentDataset[T_co]):
     """
     Extension of `PersistentDataset` using LMDB as the backend.
@@ -619,15 +640,34 @@ class LMDBDataset(PersistentDataset[T_co]):
         if not self.cache_dir:
             raise ValueError("cache_dir must be specified.")
         self.db_file = self.cache_dir / f"{db_name}.lmdb"
+        self._db_key = str(self.db_file.resolve())  # one key per file, however its path is spelled
+        self._register_lmdb_user()
         self.lmdb_kwargs = lmdb_kwargs or {}
         if not self.lmdb_kwargs.get("map_size", 0):
             self.lmdb_kwargs["map_size"] = 1024**4  # default map_size
         # lmdb is single-writer multi-reader by default
         # the cache is created without multi-threading
-        self._read_env: Any | None = None
         # this runs on the primary thread/process
-        read_env = self._fill_cache_start_reader(show_progress=self.progress)
-        read_env.close()
+        self._fill_cache_start_reader(show_progress=self.progress)
+        self.close()
+
+    def _register_lmdb_user(self) -> None:
+        """Count this dataset as a user of its cache file, until it is garbage collected."""
+        with _LMDB_USERS_LOCK:
+            _LMDB_USERS[self._db_key] = _LMDB_USERS.get(self._db_key, 0) + 1
+        weakref.finalize(self, _release_lmdb_file, self._db_key)
+
+    def __setstate__(self, state):
+        # copies and unpickled datasets, such as those in spawned DataLoader workers, use the file too
+        self.__dict__.update(state)
+        if "_db_key" not in state:  # pickled by an earlier MONAI version
+            self._db_key = str(self.db_file.resolve())
+        self._register_lmdb_user()
+
+    @property
+    def _read_env(self) -> Any | None:
+        """The open read env of this dataset's cache file in this process, shared with other datasets on that file."""
+        return _LMDB_READ_ENVS.get(self._db_key)
 
     def set_data(self, data: Sequence):
         """
@@ -635,7 +675,7 @@ class LMDBDataset(PersistentDataset[T_co]):
         """
         self.close()
         super().set_data(data=data)
-        self._read_env = self._fill_cache_start_reader(show_progress=self.progress)
+        self._fill_cache_start_reader(show_progress=self.progress)
 
     def _safe_serialize(self, val):
         """Serialize the tensor/array `val` using the pickle protocol, and return its bytes object."""
@@ -656,50 +696,51 @@ class LMDBDataset(PersistentDataset[T_co]):
         Args:
             show_progress: whether to show the progress bar if possible.
         """
-        # Close any open read environment before attempting write-mode access
-        # to prevent "environment already open" errors when multiple LMDBDataset
-        # instances target the same db file
-        if self._read_env is not None:
-            self._read_env.close()
-            self._read_env = None
+        # close the read env of this file, which may belong to another dataset, before opening it for writing:
+        # py-lmdb raises "environment already open" otherwise
+        self.close()
         # create cache
         self.lmdb_kwargs["readonly"] = False
         env = lmdb.open(path=f"{self.db_file}", subdir=False, **self.lmdb_kwargs)
         if show_progress and not has_tqdm:
             warnings.warn("LMDBDataset: tqdm is not installed. not displaying the caching progress.")
-        # one short read transaction per lookup: env.set_mapsize below must not run while a transaction is open
-        for item in tqdm(self.data) if has_tqdm and show_progress else self.data:
-            key = self.hash_func(item)
-            done, retry, val = False, 5, None
-            while not done and retry > 0:
-                try:
-                    with env.begin(write=False) as search_txn, search_txn.cursor() as cursor:
-                        done = cursor.set_key(key)
-                    if done:
-                        continue
-                    if val is None:
-                        val = self._pre_transform(deepcopy(item))  # keep the original hashed
-                        # val = pickle.dumps(val, protocol=self.pickle_protocol)
-                        val = self._safe_serialize(val)
-                    with env.begin(write=True) as txn:
-                        txn.put(key, val)
-                    done = True
-                except lmdb.MapFullError:
-                    done, retry = False, retry - 1
+        # close the write env on every path: py-lmdb refuses to open the file again while it is open
+        try:
+            # one short read transaction per lookup: env.set_mapsize below must not run while a transaction is open
+            for item in tqdm(self.data) if has_tqdm and show_progress else self.data:
+                key = self.hash_func(item)
+                done, retry, val = False, 5, None
+                while not done and retry > 0:
+                    try:
+                        with env.begin(write=False) as search_txn, search_txn.cursor() as cursor:
+                            done = cursor.set_key(key)
+                        if done:
+                            continue
+                        if val is None:
+                            val = self._pre_transform(deepcopy(item))  # keep the original hashed
+                            # val = pickle.dumps(val, protocol=self.pickle_protocol)
+                            val = self._safe_serialize(val)
+                        with env.begin(write=True) as txn:
+                            txn.put(key, val)
+                        done = True
+                    except lmdb.MapFullError:
+                        done, retry = False, retry - 1
+                        size = env.info()["map_size"]
+                        new_size = size * 2
+                        warnings.warn(
+                            f"Resizing the cache database from {int(size) >> 20}MB to {int(new_size) >> 20}MB."
+                        )
+                        env.set_mapsize(new_size)
+                    except lmdb.MapResizedError:
+                        # the mapsize is increased by another process
+                        # set_mapsize with a size of 0 to adopt the new size
+                        env.set_mapsize(0)
+                if not done:  # still has the map full error
                     size = env.info()["map_size"]
-                    new_size = size * 2
-                    warnings.warn(f"Resizing the cache database from {int(size) >> 20}MB to {int(new_size) >> 20}MB.")
-                    env.set_mapsize(new_size)
-                except lmdb.MapResizedError:
-                    # the mapsize is increased by another process
-                    # set_mapsize with a size of 0 to adopt the new size
-                    env.set_mapsize(0)
-            if not done:  # still has the map full error
-                size = env.info()["map_size"]
-                env.close()
-                raise ValueError(f"LMDB map size reached, increase size above current size of {size}.")
-        size = env.info()["map_size"]
-        env.close()
+                    raise ValueError(f"LMDB map size reached, increase size above current size of {size}.")
+            size = env.info()["map_size"]
+        finally:
+            env.close()
         # read-only database env
         self.lmdb_kwargs["readonly"] = True
         self.lmdb_kwargs["map_size"] = size
@@ -707,14 +748,17 @@ class LMDBDataset(PersistentDataset[T_co]):
             self.lmdb_kwargs["lock"] = False
         if self.lmdb_kwargs.get("readahead", None) is None:
             self.lmdb_kwargs["readahead"] = False
-        return lmdb.open(path=f"{self.db_file}", subdir=False, **self.lmdb_kwargs)
+        env = lmdb.open(path=f"{self.db_file}", subdir=False, **self.lmdb_kwargs)
+        _LMDB_READ_ENVS[self._db_key] = env
+        return env
 
     def _cachecheck(self, item_transformed):
         """If the item is not found in the lmdb file, resolves to the persistent cache default behaviour."""
-        if self._read_env is None:
-            # this runs on multiple processes, each one should have its own env.
-            self._read_env = self._fill_cache_start_reader(show_progress=False)
-        with self._read_env.begin(write=False) as txn:
+        read_env = self._read_env
+        if read_env is None:
+            # this runs in each process; a fork-based DataLoader worker inherits the env its parent had open
+            read_env = self._fill_cache_start_reader(show_progress=False)
+        with read_env.begin(write=False) as txn:
             data = txn.get(self.hash_func(item_transformed))
         if data is None:
             warnings.warn("LMDBDataset: cache key not found, running fallback caching.")
@@ -730,19 +774,20 @@ class LMDBDataset(PersistentDataset[T_co]):
         Returns: dataset info dictionary.
 
         """
-        if self._read_env is None:
-            self._read_env = self._fill_cache_start_reader()
-        out = dict(self._read_env.info())
+        read_env = self._read_env
+        if read_env is None:
+            read_env = self._fill_cache_start_reader()
+        out = dict(read_env.info())
         out["size"] = len(self.data)
         out["filename"] = f"{self.db_file.absolute()}"
         self.close()
         return out
 
     def close(self):
-        """Close the read environment and set it to None, if it exists."""
-        if self._read_env:
-            self._read_env.close()
-            self._read_env = None
+        """Close the read environment of this dataset's cache file, if it is open in this process."""
+        read_env = _LMDB_READ_ENVS.pop(self._db_key, None)
+        if read_env is not None:
+            read_env.close()
 
 
 class CacheDataset(Dataset[T_co]):

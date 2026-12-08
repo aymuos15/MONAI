@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import copy
+import gc
 import os
 import shutil
 import tempfile
@@ -21,6 +23,7 @@ import numpy as np
 from parameterized import parameterized
 
 from monai.data import LMDBDataset, json_hashing, pickle_hashing
+from monai.data.dataset import _LMDB_READ_ENVS
 from monai.transforms import Compose, LoadImaged, SimulateDelayd, Transform
 
 TEST_CASE_1 = [
@@ -112,6 +115,33 @@ class TestLMDBDataset(unittest.TestCase):
             )
         self.addCleanup(ds.close)
         np.testing.assert_array_equal(np.stack(list(ds)), np.stack(items))
+
+    def test_two_datasets_share_cache_file(self):
+        """Two datasets on the same cache file can both be read in one process, in turn."""
+        train = [np.full((8, 8), i, dtype=np.float32) for i in range(3)]
+        val = [np.full((8, 8), i, dtype=np.float32) for i in range(3, 5)]
+        tempdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tempdir)
+        train_ds = LMDBDataset(train, transform=Compose([]), cache_dir=tempdir, progress=False)
+        val_ds = LMDBDataset(val, transform=Compose([]), cache_dir=tempdir, progress=False)
+        self.addCleanup(train_ds.close)
+        reads = np.concatenate([np.stack(list(ds)) for ds in (train_ds, val_ds, train_ds, val_ds)])
+        np.testing.assert_array_equal(reads, np.stack(train + val + train + val))
+
+    def test_cache_file_closed_with_last_dataset(self):
+        """The shared read env stays open while any dataset on the file, or a copy of one, remains."""
+        tempdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tempdir)
+        ds = LMDBDataset([np.zeros(4)], transform=Compose([]), cache_dir=tempdir, progress=False)
+        ds_copy = copy.deepcopy(ds)
+        key = ds._db_key
+        list(ds)
+        del ds
+        gc.collect()
+        self.assertIn(key, _LMDB_READ_ENVS, "closed while a copy still uses it")
+        del ds_copy
+        gc.collect()
+        self.assertNotIn(key, _LMDB_READ_ENVS, "not closed after the last dataset was dropped")
 
     @parameterized.expand([TEST_CASE_1, TEST_CASE_2, TEST_CASE_3, TEST_CASE_4, TEST_CASE_5, TEST_CASE_6, TEST_CASE_7])
     def test_shape(self, transform, expected_shape, kwargs=None):
