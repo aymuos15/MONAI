@@ -871,6 +871,9 @@ def test_local_inversion(invertible_xform, to_invert, im, dict_key=None):
 
 
 def command_line_tests(cmd, copy_env=True):
+    if cmd[:2] == ["coverage", "run"] and not os.environ.get("COVERAGE_RUN"):
+        # `coverage run` roughly doubles the cost of the subprocess, so use it only when the tests run under coverage
+        cmd = [sys.executable, *cmd[2:]]
     test_env = os.environ.copy() if copy_env else os.environ
     print(f"CUDA_VISIBLE_DEVICES in {__file__}", test_env.get("CUDA_VISIBLE_DEVICES"))
     try:
