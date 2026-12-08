@@ -120,9 +120,9 @@ jobs:
         python -m pip install .[all,testing]
     - name: Lint and type check
       run: |
-        # clean up temporary files
-        $(pwd)/runtests.sh --build --clean
-        $(pwd)/runtests.sh --build --${{ matrix.opt }}
+        # neither check needs the C++ extension; remove the build/ left by `pip install .`, as --clean did before
+        rm -rf build
+        $(pwd)/runtests.sh --${{ matrix.opt }}
 
   min-dep:  # Test with minumum dependencies installed for different OS, Python, and PyTorch combinations
     runs-on: ${{ matrix.os }}
