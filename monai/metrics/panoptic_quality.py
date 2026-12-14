@@ -281,7 +281,7 @@ def _get_pairwise_iou(
     union = true_area[1:, None] + pred_area[None, 1:] - inter
     pairwise_iou = torch.where(inter > 0, inter / union.clamp_min(1), pairwise_iou.to(inter.device))
 
-    return pairwise_iou.to(device), true_id_list, pred_id_list
+    return pairwise_iou.to(device=device, dtype=torch.float), true_id_list, pred_id_list
 
 
 def _get_paired_iou(
