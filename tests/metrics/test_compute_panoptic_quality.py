@@ -239,6 +239,35 @@ class TestPanopticQualityMetric(unittest.TestCase):
         pairwise, _, _ = _get_pairwise_iou(sparse_pred, sparse_gt, device=_device)
         np.testing.assert_allclose(pairwise.cpu().numpy(), [[0.5, 0.0], [0.0, 1.0]], atol=1e-6)
 
+    def test_pairwise_iou_double_default_preserves_dtype_and_threshold(self):
+        original_dtype = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(torch.float64)
+            gt = torch.tensor([[1, 1, 1]], dtype=torch.int, device=_device)
+            pred = torch.tensor([[1, 0, 0]], dtype=torch.int, device=_device)
+            actual, _, _ = _get_pairwise_iou(pred, gt, device=_device)
+            rounded = torch.tensor(1 / 3, dtype=torch.float32)
+            torch.testing.assert_close(actual, rounded.reshape(1, 1).to(_device), rtol=0, atol=0)
+
+            previous = torch.nextafter(rounded, torch.full_like(rounded, -torch.inf)).item()
+            following = torch.nextafter(rounded, torch.full_like(rounded, torch.inf)).item()
+            cases = [
+                (previous, [1, 0, 0, rounded.item()]),
+                (1 / 3 - 1e-10, [0, 1, 1, 0]),
+                (rounded.item(), [0, 1, 1, 0]),
+                (following, [0, 1, 1, 0]),
+            ]
+            for threshold, expected in cases:
+                with self.subTest(threshold=threshold):
+                    confusion = compute_panoptic_quality(
+                        pred, gt, match_iou_threshold=threshold, output_confusion_matrix=True
+                    )
+                    torch.testing.assert_close(
+                        confusion, torch.tensor(expected, dtype=torch.float32, device=_device), rtol=0, atol=0
+                    )
+        finally:
+            torch.set_default_dtype(original_dtype)
+
     def test_compute_mean_iou_invalid_shape(self):
         """Test that compute_mean_iou raises ValueError for invalid shapes."""
         from monai.metrics.panoptic_quality import compute_mean_iou
