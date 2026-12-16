@@ -16,7 +16,7 @@ import unittest
 import torch
 from parameterized import parameterized
 
-from monai.data import MetaTensor
+from monai.data import MetaTensor, list_data_collate
 from monai.metrics.panoptic_quality import _get_pairwise_iou, compute_panoptic_quality
 
 
@@ -36,6 +36,27 @@ class TestPanopticQualityCompatibility(unittest.TestCase):
             pairwise_iou, _, _ = _get_pairwise_iou(pred, gt)
             self.assertIs(type(pairwise_iou), torch.Tensor)
             torch.testing.assert_close(pairwise_iou, torch.eye(2, dtype=torch.float), rtol=0, atol=0)
+
+    def test_collated_instance_ids(self):
+        pair = [MetaTensor(torch.tensor([[1, 0], [0, 2]]), meta={"idx": i}) for i in range(2)]
+        instances = list_data_collate(pair)
+        self.assertTrue(instances.is_batch)
+        actual = compute_panoptic_quality(instances, instances, output_confusion_matrix=True)
+        torch.testing.assert_close(actual, torch.tensor([2.0, 0.0, 0.0, 2.0]))
+
+    def test_half_default_preserves_scalar_division(self):
+        original_dtype = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(torch.float16)
+            pred = torch.ones((2, 65536), dtype=torch.int)
+            gt = pred.clone()
+            gt[1] = 2
+            matrix, _, _ = _get_pairwise_iou(pred, gt)
+            overlap = torch.tensor(65536)
+            scalar = (overlap / (2 * overlap)).float()
+            torch.testing.assert_close(matrix, scalar.expand(2, 1), rtol=0, atol=0, equal_nan=True)
+        finally:
+            torch.set_default_dtype(original_dtype)
 
     def test_subclass_without_bincount_uses_per_mask_dispatch(self):
         image = torch.tensor([[0, 1, 1], [2, 2, 0]]).as_subclass(_NoBincountTensor)

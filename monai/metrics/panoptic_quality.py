@@ -236,6 +236,13 @@ def compute_panoptic_quality(
     return torch.as_tensor(iou_sum / (tp + 0.5 * fp + 0.5 * fn + smooth_numerator), device=pred.device)
 
 
+def _can_count_instances(pred: torch.Tensor, gt: torch.Tensor) -> bool:
+    """Preserve batch indexing, custom dispatch and low-precision scalar division on the original path."""
+    return torch.get_default_dtype() in (torch.float32, torch.float64) and all(
+        type(t) is torch.Tensor or (type(t) is MetaTensor and not t.is_batch) for t in (pred, gt)
+    )
+
+
 def _get_id_list(gt: torch.Tensor, *, check_signed: bool) -> tuple[list[torch.Tensor], bool]:
     id_list = list(gt.unique())
     has_negative_ids = False
@@ -262,7 +269,7 @@ def _id_tensor(id_list: list[torch.Tensor], device: torch.device) -> torch.Tenso
 def _get_pairwise_iou(
     pred: torch.Tensor, gt: torch.Tensor, device: str | torch.device = "cpu"
 ) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]]:
-    use_bincount = type(pred) in (torch.Tensor, MetaTensor) and type(gt) in (torch.Tensor, MetaTensor)
+    use_bincount = _can_count_instances(pred, gt)
     pred_id_list, pred_has_negative_ids = _get_id_list(pred, check_signed=use_bincount)
     true_id_list, gt_has_negative_ids = _get_id_list(gt, check_signed=use_bincount)
 
