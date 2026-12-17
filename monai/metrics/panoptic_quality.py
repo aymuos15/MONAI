@@ -210,11 +210,15 @@ def compute_panoptic_quality(
     gt = gt.int()
     pred = pred.int()
 
-    if remap is True:
-        gt = remap_instance_id(gt)
-        pred = remap_instance_id(pred)
-
-    pairwise_iou, true_id_list, pred_id_list = _get_pairwise_iou(pred, gt, device=pred.device)
+    pairwise_iou = _bounded_remapped_iou(pred, gt) if remap is True else None
+    if pairwise_iou is None:
+        if remap is True:
+            gt = remap_instance_id(gt)
+            pred = remap_instance_id(pred)
+        pairwise_iou, true_id_list, pred_id_list = _get_pairwise_iou(pred, gt, device=pred.device)
+    else:
+        true_id_list = range(pairwise_iou.size(0) + 1)
+        pred_id_list = range(pairwise_iou.size(1) + 1)
     paired_iou, paired_true, paired_pred = _get_paired_iou(
         pairwise_iou, match_iou_threshold, device=pairwise_iou.device
     )
@@ -234,6 +238,34 @@ def compute_panoptic_quality(
     if metric_name == "sq":
         return torch.as_tensor(iou_sum / (tp + smooth_numerator), device=pred.device)
     return torch.as_tensor(iou_sum / (tp + 0.5 * fp + 0.5 * fn + smooth_numerator), device=pred.device)
+
+
+def _bounded_remapped_iou(pred: torch.Tensor, gt: torch.Tensor) -> torch.Tensor | None:
+    """Compute remapped IoU directly for small CPU label spaces, or defer to the general path."""
+    if not _can_count_instances(pred, gt):
+        return None
+    if pred.device.type != "cpu" or gt.device != pred.device or not pred.numel():
+        return None
+    if type(pred) is MetaTensor:
+        pred = pred.as_tensor()
+    if type(gt) is MetaTensor:
+        gt = gt.as_tensor()
+
+    true_min, true_max = torch.aminmax(gt)
+    pred_min, pred_max = torch.aminmax(pred)
+    height, width = int(true_max) + 1, int(pred_max) + 1
+    # Bound the int64 histogram to 8 MiB and one bin per pixel above the small-image floor.
+    if true_min < 0 or pred_min < 0 or height * width > min(1 << 20, max(256, pred.numel())):
+        return None
+
+    joint = (gt * width + pred).flatten()
+    counts = torch.bincount(joint, minlength=height * width).view(height, width)
+    true_areas, pred_areas = counts.sum(1)[1:], counts.sum(0)[1:]
+    # Sum over background first, then keep occupied foreground IDs in remap_instance_id order.
+    rows, cols = true_areas > 0, pred_areas > 0
+    inter = counts[1:, 1:][rows][:, cols]
+    union = true_areas[rows, None] + pred_areas[None, cols] - inter
+    return (inter / union).float()
 
 
 def _can_count_instances(pred: torch.Tensor, gt: torch.Tensor) -> bool:
