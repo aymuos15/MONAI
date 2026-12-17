@@ -15,6 +15,7 @@ from collections.abc import Sequence
 
 import torch
 
+from monai.data import MetaTensor
 from monai.metrics.metric import CumulativeIterationMetric
 from monai.metrics.utils import do_metric_reduction, remap_instance_id
 from monai.utils import MetricReduction, ensure_tuple, optional_import
@@ -209,11 +210,15 @@ def compute_panoptic_quality(
     gt = gt.int()
     pred = pred.int()
 
-    if remap is True:
-        gt = remap_instance_id(gt)
-        pred = remap_instance_id(pred)
-
-    pairwise_iou, true_id_list, pred_id_list = _get_pairwise_iou(pred, gt, device=pred.device)
+    pairwise_iou = _bounded_remapped_iou(pred, gt) if remap is True else None
+    if pairwise_iou is None:
+        if remap is True:
+            gt = remap_instance_id(gt)
+            pred = remap_instance_id(pred)
+        pairwise_iou, true_id_list, pred_id_list = _get_pairwise_iou(pred, gt, device=pred.device)
+    else:
+        true_id_list = range(pairwise_iou.size(0) + 1)
+        pred_id_list = range(pairwise_iou.size(1) + 1)
     paired_iou, paired_true, paired_pred = _get_paired_iou(
         pairwise_iou, match_iou_threshold, device=pairwise_iou.device
     )
@@ -235,13 +240,58 @@ def compute_panoptic_quality(
     return torch.as_tensor(iou_sum / (tp + 0.5 * fp + 0.5 * fn + smooth_numerator), device=pred.device)
 
 
-def _get_id_list(gt: torch.Tensor) -> list[torch.Tensor]:
+def _bounded_remapped_iou(pred: torch.Tensor, gt: torch.Tensor) -> torch.Tensor | None:
+    """Compute remapped IoU directly for small CPU label spaces, or defer to the general path."""
+    if not _can_count_instances(pred, gt):
+        return None
+    if pred.device.type != "cpu" or gt.device != pred.device or not pred.numel():
+        return None
+    if type(pred) is MetaTensor:
+        pred = pred.as_tensor()
+    if type(gt) is MetaTensor:
+        gt = gt.as_tensor()
+
+    true_min, true_max = torch.aminmax(gt)
+    pred_min, pred_max = torch.aminmax(pred)
+    height, width = int(true_max) + 1, int(pred_max) + 1
+    # Bound the int64 histogram to 8 MiB and one bin per pixel above the small-image floor.
+    if true_min < 0 or pred_min < 0 or height * width > min(1 << 20, max(256, pred.numel())):
+        return None
+
+    joint = (gt * width + pred).flatten()
+    counts = torch.bincount(joint, minlength=height * width).view(height, width)
+    true_areas, pred_areas = counts.sum(1)[1:], counts.sum(0)[1:]
+    # Sum over background first, then keep occupied foreground IDs in remap_instance_id order.
+    rows, cols = true_areas > 0, pred_areas > 0
+    inter = counts[1:, 1:][rows][:, cols]
+    union = true_areas[rows, None] + pred_areas[None, cols] - inter
+    return (inter / union).float()
+
+
+def _can_count_instances(pred: torch.Tensor, gt: torch.Tensor) -> bool:
+    """Preserve batch indexing, custom dispatch and low-precision scalar division on the original path."""
+    return torch.get_default_dtype() in (torch.float32, torch.float64) and all(
+        type(t) is torch.Tensor or (type(t) is MetaTensor and not t.is_batch) for t in (pred, gt)
+    )
+
+
+def _get_id_list(gt: torch.Tensor, *, check_signed: bool) -> tuple[list[torch.Tensor], bool]:
     id_list = list(gt.unique())
+    has_negative_ids = False
+    if check_signed and id_list:
+        # unique() sorts the labels. A nonnegative minimum establishes where zero belongs.
+        minimum = id_list[0].item()
+        if minimum == 0:
+            return id_list, False
+        if minimum > 0:
+            return [torch.tensor(0).int(), *id_list], False
+        has_negative_ids = minimum < 0
+
     # ensure id 0 is included
     if 0 not in id_list:
         id_list.insert(0, torch.tensor(0).int())
 
-    return id_list
+    return id_list, has_negative_ids
 
 
 def _id_tensor(id_list: list[torch.Tensor], device: torch.device) -> torch.Tensor:
@@ -251,8 +301,12 @@ def _id_tensor(id_list: list[torch.Tensor], device: torch.device) -> torch.Tenso
 def _get_pairwise_iou(
     pred: torch.Tensor, gt: torch.Tensor, device: str | torch.device = "cpu"
 ) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]]:
-    pred_id_list = _get_id_list(pred)
-    true_id_list = _get_id_list(gt)
+    use_bincount = _can_count_instances(pred, gt)
+    pred_id_list, pred_has_negative_ids = _get_id_list(pred, check_signed=use_bincount)
+    true_id_list, gt_has_negative_ids = _get_id_list(gt, check_signed=use_bincount)
+
+    if not use_bincount or pred_has_negative_ids or gt_has_negative_ids:
+        return _get_pairwise_iou_legacy(pred, gt, pred_id_list, true_id_list, device)
 
     num_true = len(true_id_list) - 1
     num_pred = len(pred_id_list) - 1
@@ -281,7 +335,47 @@ def _get_pairwise_iou(
     union = true_area[1:, None] + pred_area[None, 1:] - inter
     pairwise_iou = torch.where(inter > 0, inter / union.clamp_min(1), pairwise_iou.to(inter.device))
 
-    return pairwise_iou.to(device), true_id_list, pred_id_list
+    pairwise_iou = pairwise_iou.to(device=device, dtype=torch.float)
+    if type(pairwise_iou) is MetaTensor:
+        pairwise_iou = pairwise_iou.as_tensor()
+    return pairwise_iou, true_id_list, pred_id_list
+
+
+def _get_pairwise_iou_legacy(
+    pred: torch.Tensor,
+    gt: torch.Tensor,
+    pred_id_list: list[torch.Tensor],
+    true_id_list: list[torch.Tensor],
+    device: str | torch.device,
+) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]]:
+    """Keep the original per-mask dispatch for signed IDs and tensor subclasses."""
+
+    pairwise_iou = torch.zeros([len(true_id_list) - 1, len(pred_id_list) - 1], dtype=torch.float, device=device)
+    true_masks: list[torch.Tensor] = []
+    pred_masks: list[torch.Tensor] = []
+
+    for t in true_id_list[1:]:
+        t_mask = torch.as_tensor(gt == t, device=device).int()
+        true_masks.append(t_mask)
+
+    for p in pred_id_list[1:]:
+        p_mask = torch.as_tensor(pred == p, device=device).int()
+        pred_masks.append(p_mask)
+
+    for true_id in range(1, len(true_id_list)):
+        t_mask = true_masks[true_id - 1]
+        pred_true_overlap = pred[t_mask > 0]
+        pred_true_overlap_id = list(pred_true_overlap.unique())
+        for pred_id in pred_true_overlap_id:
+            if pred_id == 0:
+                continue
+            p_mask = pred_masks[pred_id - 1]
+            total = (t_mask + p_mask).sum()
+            inter = (t_mask * p_mask).sum()
+            iou = inter / (total - inter)
+            pairwise_iou[true_id - 1, pred_id - 1] = iou
+
+    return pairwise_iou, true_id_list, pred_id_list
 
 
 def _get_paired_iou(
